@@ -258,7 +258,7 @@ public class JobDriver_Mounted : JobDriver
                 if (allowedJob && checkTargets && Rider.CurJob.targetA.Thing?.InteractionCell == riderDestination)
                     allowedJob = false;
                 //If the mount's non-drafted rider is heading towards a forbidden area, they'll need to dismount
-                if ((!allowedJob && Rider.Position.DistanceTo(riderDestination) < 25f) ||
+                if (((!allowedJob || IsWanderingIndoors(riderDestination)) && Rider.Position.DistanceTo(riderDestination) < 25f) ||
                     !riderDestination.CanRideAt(areaNoMount))
                 {
                     IsParking = true;
@@ -306,6 +306,17 @@ public class JobDriver_Mounted : JobDriver
             return DismountReason.False; //Caravan just entered map and has not picked a job yet on this tick.
 
         return DismountReason.False;
+    }
+
+    //Such as going to a party. Once inside, the rider stands around and is in no hurry to take the mount back out
+    private bool IsWanderingIndoors(IntVec3 riderDestination)
+    {
+        if (Rider.CurJobDef != JobDefOf.GotoWander || Rider.Faction is not { IsPlayer: true } || Rider.IsFormingCaravan())
+            return false;
+
+        var room = riderDestination.GetRoom(_map);
+        return room != null && !room.UsesOutdoorTemperature && room.Role != ResourceBank.RoomRoleDefOf.Barn &&
+               !MountUtility.IsHarmfulOutdoors(_map);
     }
 
     private static bool CheckReason(DismountReason dismountReason, out DismountReason reason)

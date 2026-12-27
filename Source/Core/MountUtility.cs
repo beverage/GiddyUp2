@@ -336,6 +336,14 @@ public static class MountUtility
         Dismount(rider, animal, pawnData, true, ropeIfNeeded: false, waitForRider: false);
     }
 
+    //Don't lead a mount out from under a roof into any of these
+    public static bool IsHarmfulOutdoors(Map map)
+    {
+        return map.weatherManager.curWeather.doToxicBuildup ||
+               map.gameConditionManager.ConditionIsActive(GameConditionDefOf.ToxicFallout) ||
+               map.gameConditionManager.GetActiveCondition<GameCondition_BloodRain>() != null;
+    }
+
     public static bool FindPlaceToDismount(this Pawn rider, 
         Area? areaDropAnimal, 
         Area? areaNoMount, 
@@ -345,6 +353,9 @@ public static class MountUtility
         out DismountLocationType dismountLocationType)
     {
         var map = rider.Map;
+        var allowedArea = rider.playerSettings?.EffectiveAreaRestrictionInPawnCurrentMap;
+        if (allowedArea != null && (allowedArea.TrueCount == 0 || !allowedArea[riderDestination]))
+            allowedArea = null; //Not restricted, or sent out of the area anyway
         if (areaDropAnimal == null || areaDropAnimal.TrueCount == 0)
         {
             dismountLocationType = DismountLocationType.Pen;
@@ -354,6 +365,9 @@ public static class MountUtility
         {
             dismountLocationType = DismountLocationType.Spot;
             parkLoc = areaDropAnimal.GetClosestAreaLoc(riderDestination);
+            //No reason to leave the allowed area if just wandering. Pens outside of it are already skipped
+            if (rider.CurJobDef == JobDefOf.GotoWander && allowedArea != null && !allowedArea[parkLoc])
+                parkLoc = IntVec3.Invalid;
         }
 
         //Invalidate the results if not reachable
@@ -371,8 +385,11 @@ public static class MountUtility
                                                   (areaNoMount == null || !areaNoMount.innerGrid[map.cellIndices.CellToIndex(cell)]) &&
                                                   rider.CanReserveAndReach(cell, PathEndMode.OnCell, Danger.None);
 
-            var foundRandomCellNear = false;
-            for (var attempt = 1; attempt < 8; attempt++)
+            //Open air or a barn first, but no farther out than the drop-off. Any free cell if there is none nearby
+            var foundRandomCellNear = !IsHarmfulOutdoors(map) && TryHitchOutdoors(freeCell, Math.Min(35f, parkLoc.DistanceTo(riderDestination)), out parkLoc);
+            if (!foundRandomCellNear && allowedArea != null)
+                foundRandomCellNear = TryHitchInAllowedArea(freeCell, out parkLoc);
+            for (var attempt = 1; attempt < 8 && !foundRandomCellNear; attempt++)
                 if (CellFinder.TryFindRandomCellNear(riderDestination, map, attempt * 5, freeCell, out parkLoc))
                 {
                     foundRandomCellNear = true;
@@ -412,6 +429,87 @@ public static class MountUtility
             var pen = AnimalPenUtility.GetPenAnimalShouldBeTakenTo(rider, animal, out var failReason, true);
             if (pen != null)
                 parkLoc = AnimalPenUtility.FindPlaceInPenToStand(pen, rider);
+        }
+
+        //Searches outwards from the destination by region, so the spot is near the way in and not just behind a wall
+        bool TryHitchOutdoors(Predicate<IntVec3> freeCell, float maxDistance, out IntVec3 parkLoc)
+        {
+            var closestCell = IntVec3.Invalid;
+            var traverseParms = TraverseParms.For(rider);
+            Predicate<IntVec3> hitchCell = cell => cell.DistanceTo(riderDestination) <= maxDistance &&
+                                                   IsOpenAirOrBarn(cell) && //Also rules out cells off the map
+                                                   (allowedArea == null || allowedArea[cell]) &&
+                                                   !IsNearDoor(cell) && freeCell(cell);
+
+            foreach (var startRegion in RegionsAtDestination())
+                RegionTraverser.BreadthFirstTraverse(startRegion,
+                    (_, region) => region.Allows(traverseParms, false) &&
+                                   region.extentsClose.ClosestDistSquaredTo(riderDestination) <= maxDistance * maxDistance,
+                    region =>
+                    {
+                        var found = region.Cells
+                            .OrderBy(cell => cell.DistanceToSquared(riderDestination))
+                            .FirstOrFallback(cell => hitchCell(cell), IntVec3.Invalid);
+                        if (!found.IsValid)
+                            return false;
+                        if (!closestCell.IsValid ||
+                            found.DistanceToSquared(riderDestination) < closestCell.DistanceToSquared(riderDestination))
+                            closestCell = found;
+                        return true;
+                    });
+
+            parkLoc = closestCell;
+            if (!closestCell.IsValid)
+                return false;
+
+            //Spread out a little, so a group doesn't end up on the same cell, but stay on this side of any wall
+            var closestRegion = closestCell.GetRegion(map);
+            var nearbyRegions = closestRegion.NeighborsOfSameType.Append(closestRegion).ToHashSet();
+            return CellFinder.TryFindRandomCellNear(closestCell, map, 5,
+                cell => hitchCell(cell) && nearbyRegions.Contains(cell.GetRegion(map)), out parkLoc);
+        }
+
+        //The area can be small, so check each of its cells instead of trying a few at random
+        bool TryHitchInAllowedArea(Predicate<IntVec3> freeCell, out IntVec3 parkLoc)
+        {
+            for (var attempt = 1; attempt < 8; attempt++)
+                if (CellRect.CenteredOn(riderDestination, attempt * 5).ClipInsideMap(map)
+                    .Where(cell => allowedArea[cell] && freeCell(cell))
+                    .TryRandomElement(out parkLoc))
+                    return true;
+
+            parkLoc = IntVec3.Invalid;
+            return false;
+        }
+
+        //The destination itself may be impassable and have no region, such as a wall. It can then be reached from either side
+        List<Region> RegionsAtDestination()
+        {
+            var cells = GenRadial.RadialCellsAround(riderDestination, 3f, true)
+                .Where(cell => cell.GetRegion(map) != null)
+                .ToList();
+            return cells
+                .TakeWhile(cell => cell.DistanceTo(riderDestination) <= cells[0].DistanceTo(riderDestination) + 0.5f)
+                .Select(cell => cell.GetRegion(map))
+                .Distinct()
+                .ToList();
+        }
+
+        //The mount can be up to two cells behind when the rider gets off. Behind a closed door, it can't reach the spot and breaks loose
+        bool IsNearDoor(IntVec3 cell)
+        {
+            foreach (var nearbyCell in CellRect.CenteredOn(cell, 2).ClipInsideMap(map))
+                if (nearbyCell.GetDoor(map) != null)
+                    return true;
+            return false;
+        }
+
+        bool IsOpenAirOrBarn(IntVec3 cell)
+        {
+            var room = cell.GetRoom(map);
+            if (room == null)
+                return false;
+            return room.Role == ResourceBank.RoomRoleDefOf.Barn || (room.UsesOutdoorTemperature && !cell.Roofed(map));
         }
 
         #endregion
