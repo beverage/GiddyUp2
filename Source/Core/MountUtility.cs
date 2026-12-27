@@ -336,6 +336,14 @@ public static class MountUtility
         Dismount(rider, animal, pawnData, true, ropeIfNeeded: false, waitForRider: false);
     }
 
+    //Don't lead a mount out from under a roof into any of these
+    public static bool IsHarmfulOutdoors(Map map)
+    {
+        return map.weatherManager.curWeather.doToxicBuildup ||
+               map.gameConditionManager.ConditionIsActive(GameConditionDefOf.ToxicFallout) ||
+               map.gameConditionManager.GetActiveCondition<GameCondition_BloodRain>() != null;
+    }
+
     public static bool FindPlaceToDismount(this Pawn rider, 
         Area? areaDropAnimal, 
         Area? areaNoMount, 
@@ -345,6 +353,9 @@ public static class MountUtility
         out DismountLocationType dismountLocationType)
     {
         var map = rider.Map;
+        var allowedArea = rider.playerSettings?.EffectiveAreaRestrictionInPawnCurrentMap;
+        if (allowedArea != null && (allowedArea.TrueCount == 0 || !allowedArea[riderDestination]))
+            allowedArea = null; //Not restricted, or sent out of the area anyway
         if (areaDropAnimal == null || areaDropAnimal.TrueCount == 0)
         {
             dismountLocationType = DismountLocationType.Pen;
@@ -354,6 +365,9 @@ public static class MountUtility
         {
             dismountLocationType = DismountLocationType.Spot;
             parkLoc = areaDropAnimal.GetClosestAreaLoc(riderDestination);
+            //No reason to leave the allowed area if just wandering. Pens outside of it are already skipped
+            if (rider.CurJobDef == JobDefOf.GotoWander && allowedArea != null && !allowedArea[parkLoc])
+                parkLoc = IntVec3.Invalid;
         }
 
         //Invalidate the results if not reachable
@@ -372,7 +386,9 @@ public static class MountUtility
                                                   rider.CanReserveAndReach(cell, PathEndMode.OnCell, Danger.None);
 
             //Open air or a barn first, but no farther out than the drop-off. Any free cell if there is none nearby
-            var foundRandomCellNear = !IsHarmfulOutdoors() && TryHitchOutdoors(freeCell, Math.Min(35f, parkLoc.DistanceTo(riderDestination)), out parkLoc);
+            var foundRandomCellNear = !IsHarmfulOutdoors(map) && TryHitchOutdoors(freeCell, Math.Min(35f, parkLoc.DistanceTo(riderDestination)), out parkLoc);
+            if (!foundRandomCellNear && allowedArea != null)
+                foundRandomCellNear = TryHitchInAllowedArea(freeCell, out parkLoc);
             for (var attempt = 1; attempt < 8 && !foundRandomCellNear; attempt++)
                 if (CellFinder.TryFindRandomCellNear(riderDestination, map, attempt * 5, freeCell, out parkLoc))
                 {
@@ -421,7 +437,9 @@ public static class MountUtility
             var closestCell = IntVec3.Invalid;
             var traverseParms = TraverseParms.For(rider);
             Predicate<IntVec3> hitchCell = cell => cell.DistanceTo(riderDestination) <= maxDistance &&
-                                                   IsOpenAirOrBarn(cell) && !IsNearDoor(cell) && freeCell(cell);
+                                                   IsOpenAirOrBarn(cell) && //Also rules out cells off the map
+                                                   (allowedArea == null || allowedArea[cell]) &&
+                                                   !IsNearDoor(cell) && freeCell(cell);
 
             foreach (var startRegion in RegionsAtDestination())
                 RegionTraverser.BreadthFirstTraverse(startRegion,
@@ -451,6 +469,19 @@ public static class MountUtility
                 cell => hitchCell(cell) && nearbyRegions.Contains(cell.GetRegion(map)), out parkLoc);
         }
 
+        //The area can be small, so check each of its cells instead of trying a few at random
+        bool TryHitchInAllowedArea(Predicate<IntVec3> freeCell, out IntVec3 parkLoc)
+        {
+            for (var attempt = 1; attempt < 8; attempt++)
+                if (CellRect.CenteredOn(riderDestination, attempt * 5).ClipInsideMap(map)
+                    .Where(cell => allowedArea[cell] && freeCell(cell))
+                    .TryRandomElement(out parkLoc))
+                    return true;
+
+            parkLoc = IntVec3.Invalid;
+            return false;
+        }
+
         //The destination itself may be impassable and have no region, such as a wall. It can then be reached from either side
         List<Region> RegionsAtDestination()
         {
@@ -471,14 +502,6 @@ public static class MountUtility
                 if (nearbyCell.GetDoor(map) != null)
                     return true;
             return false;
-        }
-
-        //Don't lead a mount out from under a roof into any of these
-        bool IsHarmfulOutdoors()
-        {
-            return map.weatherManager.curWeather.doToxicBuildup ||
-                   map.gameConditionManager.ConditionIsActive(GameConditionDefOf.ToxicFallout) ||
-                   map.gameConditionManager.GetActiveCondition<GameCondition_BloodRain>() != null;
         }
 
         bool IsOpenAirOrBarn(IntVec3 cell)

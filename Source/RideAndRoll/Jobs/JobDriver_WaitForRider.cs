@@ -13,6 +13,7 @@ internal class JobDriver_WaitForRider : JobDriver
     private JobDef _initialJob = null!; //Keep track of the pawn's job
     private int _ticker = 1;
     private bool _riderReturning;
+    private float _callBackDistance = 50f;
 
     public override bool TryMakePreToilReservations(bool errorOnFailed) => true;
 
@@ -21,6 +22,7 @@ internal class JobDriver_WaitForRider : JobDriver
         base.ExposeData();
         Scribe_Values.Look(ref _riderReturning, "riderReturning");
         Scribe_Values.Look(ref _ticker, "ticker");
+        Scribe_Values.Look(ref _callBackDistance, "callBackDistance", 50f);
         Scribe_Defs.Look(ref _initialJob, "initialJob");
     }
 
@@ -29,7 +31,17 @@ internal class JobDriver_WaitForRider : JobDriver
         var waitingFor = TargetA.Thing as Pawn;
         this.FailOn(() => pawn.Map == null || waitingFor == null);
         _initialJob = waitingFor!.CurJobDef;
-        yield return new Toil { initAction = () => WalkRandomNearby(waitingFor), defaultCompleteMode = ToilCompleteMode.Instant };
+        yield return new Toil
+        {
+            initAction = () =>
+            {
+                //The rider may have picked a pen or spot far from where they're going. Only a longer trip than that is worth a ride
+                if (waitingFor.pather.Moving)
+                    _callBackDistance = Math.Max(_callBackDistance, waitingFor.pather.Destination.Cell.DistanceTo(pawn.Position) + 10f);
+                WalkRandomNearby(waitingFor);
+            },
+            defaultCompleteMode = ToilCompleteMode.Instant
+        };
         yield return new Toil
         {
             defaultCompleteMode = ToilCompleteMode.Never,
@@ -67,7 +79,7 @@ internal class JobDriver_WaitForRider : JobDriver
                     //Check if the rider is attempting to abandon the mount
                     var destinationCell = waitingFor.pather.Destination.Cell;
                     if (!_riderReturning && destinationCell != IntVec3.Zero &&
-                        destinationCell.DistanceTo(pawn.Position) > 50f)
+                        destinationCell.DistanceTo(pawn.Position) > _callBackDistance)
                     {
                         //"Wait, come pick me up!"
                         if (waitingFor.Position.DistanceTo(pawn.Position) < 15f)

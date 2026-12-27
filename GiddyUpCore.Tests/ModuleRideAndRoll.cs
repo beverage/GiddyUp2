@@ -5,8 +5,10 @@ using GiddyUp;
 using GiddyUpCore.Tests.Utils;
 using GiddyUpRideAndRoll;
 using RimWorld;
+using RimWorld.Planet;
 using Verse;
 using Verse.AI;
+using Verse.AI.Group;
 using static GiddyUp.ExtendedPawnData;
 using static GiddyUp.MountUtility;
 
@@ -16,6 +18,18 @@ namespace GiddyUpCore.Tests;
 public class ModuleRideAndRoll : RiderAndMountTest
 {
     protected override Faction FactionOfPawns => Faction.OfPlayer;
+
+    private readonly int _autoHitchDistance = ModSettings_GiddyUp.autoHitchDistance;
+
+    [TearDown]
+    public void ClearLeftovers()
+    {
+        ModSettings_GiddyUp.autoHitchDistance = _autoHitchDistance;
+        TestRoom.DisposeAll();
+        TestAllowedArea.DisposeAll();
+        ClearArea(Find.CurrentMap, ResourceBank.AreaDropMount);
+        Find.CurrentMap.gameConditionManager.GetActiveCondition(GameConditionDefOf.ToxicFallout)?.End();
+    }
 
     [Test]
     public void RidePermissionByColumn()
@@ -397,6 +411,270 @@ public class ModuleRideAndRoll : RiderAndMountTest
         yield return new WaitUntilTimeout(() => rect.Contains(_rider.Position), GenDate.TicksPerHour);
         Expect.IsFalse(_rider.IsMounted(), "Rider got back on");
         ExpectHitchedOutdoors();
+    }
+
+    [Test]
+    public IEnumerator WanderingRiderHitchesBeforeGoingIn()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+
+        Wander(center + new IntVec3(-30, 0, 0), center);
+        var rodeIn = false;
+        yield return new WaitUntilTimeout(() =>
+        {
+            rodeIn |= _rider.IsMounted() && _rider.Position.Roofed(map);
+            return !_rider.IsMounted();
+        }, GenDate.TicksPerHour);
+        Expect.IsFalse(rodeIn, "Rode into the building");
+        ExpectHitchedOutdoors();
+
+        yield return new WaitUntilTimeout(() => _rider.Position == center, GenDate.TicksPerHour);
+        Expect.IsFalse(_rider.IsMounted(), "Rider got back on");
+        ExpectHitchedOutdoors();
+    }
+
+    [Test]
+    public IEnumerator WanderingRiderAlreadyIndoorsHitchesOutside()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+
+        Wander(center + new IntVec3(4, 0, 4), center);
+        yield return new WaitUntilTimeout(() => !_rider.IsMounted(), GenDate.TicksPerHour);
+        ExpectHitchedOutdoors();
+
+        yield return new WaitUntilTimeout(() => _rider.Position == center, GenDate.TicksPerHour);
+        ExpectHitchedOutdoors();
+    }
+
+    [Test]
+    public void AutohitchStaysInTheAllowedArea()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+        using var area = new TestAllowedArea(_rider, rect);
+
+        for (var i = 0; i < 20; i++)
+        {
+            var location = FindAutohitch(center);
+            Expect.IsTrue(rect.Contains(location), $"Left the allowed area to hitch at {location}");
+        }
+
+        // Even if there is hardly any of it
+        using var smallArea = new TestAllowedArea(_rider, CellRect.CenteredOn(center, 1));
+        for (var i = 0; i < 50; i++)
+        {
+            var location = FindAutohitch(center);
+            Expect.LessThan(location.DistanceTo(center), 2f, $"Left the small allowed area to hitch at {location}");
+        }
+
+        // Sent out of the area anyway, so it no longer matters
+        var destination = new IntVec3(rect.minX - 15, 0, center.z);
+        Expect.IsFalse(rect.Contains(FindAutohitch(destination)));
+    }
+
+    [Test]
+    public void AutohitchStaysOnTheMap()
+    {
+        var map = Find.CurrentMap;
+        var corner = new IntVec3(map.Size.x - 3, 0, map.Size.z - 3);
+        using var area = new TestAllowedArea(_rider, CellRect.CenteredOn(corner, 10).ClipInsideMap(map));
+
+        for (var i = 0; i < 50; i++)
+            Expect.IsTrue(FindAutohitch(corner).InBounds(map));
+    }
+
+    [Test]
+    public IEnumerator WanderingRiderStaysInTheAllowedArea()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+        using var area = new TestAllowedArea(_rider, rect);
+        GetOrCreateArea(map, ResourceBank.AreaDropMount)[new IntVec3(rect.minX - 10, 0, center.z)] = true;
+        map.UpdateAreaCache();
+
+        Wander(center + new IntVec3(4, 0, 4), center);
+        var wentOut = false;
+        yield return new WaitUntilTimeout(() =>
+        {
+            wentOut |= !rect.Contains(_rider.Position);
+            return !_rider.IsMounted();
+        }, GenDate.TicksPerHour);
+        Expect.IsFalse(wentOut, "Rode out of the allowed area");
+        Expect.IsTrue(rect.Contains(_mount.Position), $"Mount was left outside at {_mount.Position}");
+    }
+
+    [Test]
+    public IEnumerator RiderIsNotCalledBackToAFarMountSpot()
+    {
+        ModSettings_GiddyUp.autoHitchDistance = 100;
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+        var spot = center + new IntVec3(-62, 0, 0);
+        GetOrCreateArea(map, ResourceBank.AreaDropMount)[spot] = true;
+        map.UpdateAreaCache();
+
+        Wander(center + new IntVec3(-20, 0, 0), center);
+        yield return new WaitUntilTimeout(() => _mount.CurJobDef == ResourceBank.JobDefOf.WaitForRider, GenDate.TicksPerHour);
+        Expect.LessThan(_mount.Position.DistanceTo(spot), 10f, $"Mount was left at {_mount.Position}");
+
+        // The mount only calls out while the rider is close by, so set off from right next to it
+        SetOffFromMount(center);
+        var calledBack = false;
+        yield return new WaitUntilTimeout(() =>
+        {
+            calledBack |= _rider.IsMounted() || _rider.CurJobDef == ResourceBank.JobDefOf.Mount;
+            return calledBack || rect.Contains(_rider.Position);
+        }, GenDate.TicksPerHour);
+        Expect.IsFalse(calledBack, "Rider was called back to the mount");
+    }
+
+    [Test]
+    public IEnumerator RiderIsCalledBackForALongTrip()
+    {
+        ModSettings_GiddyUp.autoHitchDistance = 100;
+        var start = Find.CurrentMap.Center + new IntVec3(-22, 0, 0);
+        _rider.Position = start;
+        _rider.Notify_Teleported();
+        _rider.GoMount(_mount, GiveJobMethod.Instant);
+        yield return new WaitTicks(1);
+        ValidateIsMounted("setup");
+
+        _rider.Dismount(_mount, _riderData, ropeIfNeeded: false);
+        yield return new WaitUntilTimeout(() => _mount.CurJobDef == ResourceBank.JobDefOf.WaitForRider, GenDate.TicksPerHour);
+        SetOffFromMount(start + new IntVec3(62, 0, 0));
+        yield return new WaitUntilTimeout(() => _rider.IsMounted(), GenDate.TicksPerHour);
+    }
+
+    private void SetOffFromMount(IntVec3 destination)
+    {
+        _rider.Position = _mount.Position;
+        _rider.Notify_Teleported();
+        _rider.jobs.TryTakeOrderedJob(JobMaker.MakeJob(JobDefOf.GotoWander, destination));
+    }
+
+    [Test]
+    public IEnumerator WanderingRiderRidesIntoABarn()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+        room.Add(ThingDef.Named("AnimalSleepingBox"), center + new IntVec3(3, 0, 3));
+        Expect.AreEqual(ResourceBank.RoomRoleDefOf.Barn, center.GetRoom(map).Role);
+
+        yield return ExpectToRideTo(center);
+    }
+
+    [Test]
+    public IEnumerator WanderingRiderRidesUnderAnOpenRoof()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+        new IntVec3(rect.minX, 0, center.z + 1).GetEdifice(map).Destroy();
+        Expect.IsTrue(center.Roofed(map), "The roof fell in");
+
+        yield return ExpectToRideTo(center);
+    }
+
+    [Test]
+    public IEnumerator WanderingRiderRidesInDuringToxicFallout()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+        var fallout = GameConditionMaker.MakeCondition(GameConditionDefOf.ToxicFallout, GenDate.TicksPerDay);
+        map.gameConditionManager.RegisterCondition(fallout);
+
+        try
+        {
+            yield return ExpectToRideTo(center);
+        }
+        finally
+        {
+            fallout.End();
+        }
+    }
+
+    [Test]
+    public IEnumerator RiderSentIndoorsStaysMounted()
+    {
+        // Not wandering, but told to go there
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+
+        yield return ExpectToRideTo(center, JobDefOf.Goto);
+    }
+
+    [Test]
+    public IEnumerator WanderingGuestStaysMounted()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+        var guests = Find.FactionManager.AllFactionsVisible.First(faction => !faction.IsPlayer && !faction.HostileTo(Faction.OfPlayer));
+        _rider.SetFaction(guests);
+        _mount.SetFaction(guests);
+
+        yield return ExpectToRideTo(center);
+    }
+
+    [Test]
+    public IEnumerator WanderingRiderFormingACaravanStaysMounted()
+    {
+        var map = Find.CurrentMap;
+        var center = map.Center + new IntVec3(40, 0, 0);
+        var rect = CellRect.CenteredOn(center, 6);
+        using var room = new TestRoom(map, rect, new IntVec3(rect.minX, 0, center.z));
+        CaravanFormingUtility.StartFormingCaravan([_rider, _mount], [], Faction.OfPlayer, [], center,
+            map.AllCells.MaxBy(cell => cell.DistanceToSquared(map.Center)), map.Tile, map.Tile);
+
+        try
+        {
+            Expect.IsTrue(_rider.IsFormingCaravan());
+            yield return ExpectToRideTo(center);
+        }
+        finally
+        {
+            if (_rider.GetLord() is { } lord)
+                map.lordManager.RemoveLord(lord);
+        }
+    }
+
+    private IEnumerator ExpectToRideTo(IntVec3 destination, JobDef? jobDef = null)
+    {
+        Wander(destination + new IntVec3(-20, 0, 0), destination, jobDef);
+        yield return new WaitUntilTimeout(() => _rider.Position == destination || !_rider.IsMounted(), GenDate.TicksPerHour);
+        ValidateIsMounted("on arrival");
+        Expect.AreEqual(destination, _rider.Position);
+    }
+
+    private void Wander(IntVec3 from, IntVec3 destination, JobDef? jobDef = null)
+    {
+        _rider.Position = from;
+        _rider.Notify_Teleported();
+        _rider.GoMount(_mount, GiveJobMethod.Instant);
+        ValidateIsMounted("setup");
+        _rider.jobs.TryTakeOrderedJob(JobMaker.MakeJob(jobDef ?? JobDefOf.GotoWander, destination));
+        // Many ticks pass between two checks, so stay there or the arrival can be missed
+        _rider.jobs.jobQueue.EnqueueLast(JobMaker.MakeJob(JobDefOf.Wait, GenDate.TicksPerDay));
     }
 
     private void ExpectHitchedOutdoors()
